@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import hashlib
 from config.conexion import obtener_conexion
 
 def configurar_estilo():
@@ -203,12 +204,94 @@ def obtener_categorias_db(id_tienda):
         conn.close()
 
 
+def _cargar_productos_edicion(id_tienda, filtro):
+    conn = obtener_conexion()
+    if not conn:
+        raise RuntimeError("No se pudo conectar a la base de datos.")
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        sql = "SELECT Cod_barra, Nombre, categoria FROM Producto WHERE id_tienda = %s"
+        params = (id_tienda,)
+        if filtro:
+            sql += " AND Cod_barra LIKE %s"
+            params += ('%' + filtro + '%',)
+        cursor.execute(sql + " ORDER BY Nombre, Cod_barra", params)
+        return cursor.fetchall()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conn.close()
+
+
+def _contar_transacciones(cursor, codigo, id_tienda):
+    cursor.execute("SELECT COUNT(*) FROM ProductoxCompra WHERE Cod_barra = %s AND id_tienda = %s", (codigo, id_tienda))
+    compras = int(cursor.fetchone()[0])
+    cursor.execute("SELECT COUNT(*) FROM ProductoxVenta WHERE Cod_barra = %s AND id_tienda = %s", (codigo, id_tienda))
+    ventas = int(cursor.fetchone()[0])
+    return compras, ventas
+
+
+def _referencias_para_eliminar(id_tienda, codigos):
+    conn = obtener_conexion()
+    if not conn:
+        raise RuntimeError("No se pudo conectar a la base de datos.")
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        return {c: _contar_transacciones(cursor, c, id_tienda) for c in codigos}
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conn.close()
+
+
+def _guardar_edicion_tabla(id_tienda, originales, cambios, eliminaciones, referencias, categorias):
+    conn = obtener_conexion()
+    if not conn:
+        raise RuntimeError("No se pudo conectar a la base de datos.")
+    cursor = None
+    try:
+        conn.autocommit = False
+        cursor = conn.cursor()
+        # Validar todas las filas antes de modificar. Bloquear en orden estable.
+        for codigo in sorted(set(cambios) | set(eliminaciones)):
+            cursor.execute("SELECT Nombre, categoria FROM Producto WHERE Cod_barra = %s AND id_tienda = %s FOR UPDATE", (codigo, id_tienda))
+            actual = cursor.fetchone()
+            if actual is None or tuple(actual) != originales[codigo]:
+                raise ValueError(f"El producto {codigo} cambió en la base de datos. Recarga la tabla y revisa los cambios.")
+        for codigo in eliminaciones:
+            if _contar_transacciones(cursor, codigo, id_tienda) != referencias[codigo]:
+                raise ValueError(f"Cambió el historial del producto {codigo}. Revisa y confirma de nuevo.")
+        for codigo, (nombre, categoria) in cambios.items():
+            if not nombre.strip():
+                raise ValueError(f"El producto {codigo} debe tener un nombre.")
+            if categoria != originales[codigo][1]:
+                if categoria not in categorias:
+                    raise ValueError(f"Selecciona una categoría activa para el producto {codigo}.")
+                cursor.execute("SELECT nombre FROM Categoria WHERE id_tienda = %s AND nombre = %s AND activo = 1 FOR UPDATE", (id_tienda, categoria))
+                if cursor.fetchone() is None:
+                    raise ValueError(f"La categoría {categoria} ya no está activa.")
+                # Consumir cualquier otra fila si hubiera nombres duplicados.
+                cursor.fetchall()
+            cursor.execute("UPDATE Producto SET Nombre = %s, categoria = %s WHERE Cod_barra = %s AND id_tienda = %s", (nombre, categoria, codigo, id_tienda))
+        for codigo in eliminaciones:
+            cursor.execute("DELETE FROM ProductoxCompra WHERE Cod_barra = %s AND id_tienda = %s", (codigo, id_tienda))
+            cursor.execute("DELETE FROM ProductoxVenta WHERE Cod_barra = %s AND id_tienda = %s", (codigo, id_tienda))
+            cursor.execute("DELETE FROM Producto WHERE Cod_barra = %s AND id_tienda = %s", (codigo, id_tienda))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cursor is not None:
+            cursor.close()
+        conn.close()
+
+
 def modulo_editar_producto():
     configurar_estilo()
-    
     st.markdown('<div class="module-title">✏️ Editar o eliminar producto</div>', unsafe_allow_html=True)
-
-    # ✅ Validación multi-tienda
     if not st.session_state.get("logueado") or "id_tienda" not in st.session_state:
         st.error("❌ No has iniciado sesión. Inicia sesión primero.")
         st.markdown("---")
@@ -219,13 +302,8 @@ def modulo_editar_producto():
 
     id_tienda = st.session_state["id_tienda"]
     nombre_tienda = st.session_state.get("nombre_tienda", "Mi Tienda")
-    
-    # Mostrar tienda actual
     st.markdown(f'<div class="info-box">🏪 Tienda: <strong>{nombre_tienda}</strong></div>', unsafe_allow_html=True)
-
-    # ✅ Cargar categorías desde la base de datos
     categorias = obtener_categorias_db(id_tienda)
-    
     if not categorias:
         st.warning("⚠️ No hay categorías disponibles. Ve a 'Gestión de Categorías' y crea una primero.")
         st.markdown("---")
@@ -236,248 +314,90 @@ def modulo_editar_producto():
                 st.rerun()
         return
 
-    cod_barra = st.text_input(
-        "🔎 Código de barras del producto",
-        placeholder="Ej: 123456789",
-        help="Ingresa el código de barras del producto que deseas editar o eliminar"
-    )
-
-    # --- Sección de edición/eliminación ---
-    if cod_barra:
-        try:
-            conn = obtener_conexion()
-            if not conn:
-                st.error("❌ No se pudo conectar a la base de datos.")
-                st.stop()
-
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT Cod_barra, Nombre, categoria
-                FROM Producto
-                WHERE Cod_barra = %s AND id_tienda = %s
-                """,
-                (cod_barra, id_tienda)
-            )
-            producto = cursor.fetchone()
-            cursor.close()
-            conn.close()
-
-            if producto:
-                st.markdown(f'<div class="info-box">📦 Producto encontrado: <strong>{producto[1]}</strong></div>', unsafe_allow_html=True)
-                
-                nuevo_nombre = st.text_input(
-                    "🏷️ Nombre del producto",
-                    value=producto[1],
-                    placeholder="Ej: Arroz blanco"
-                )
-                
-                # Obtener el índice de la categoría actual desde la lista de la BD
-                categoria_actual = producto[2]
-                try:
-                    indice_categoria = categorias.index(categoria_actual)
-                except ValueError:
-                    indice_categoria = 0
-                
-                nueva_categoria = st.selectbox(
-                    "📁 Categoría del producto",
-                    categorias,
-                    index=indice_categoria
-                )
-
-                col1, col2 = st.columns(2, gap="large")
-
-                with col1:
-                    if st.button("💾 Guardar cambios", use_container_width=True, type="primary"):
-                        try:
-                            conn = obtener_conexion()
-                            cursor = conn.cursor()
-                            cursor.execute(
-                                """
-                                UPDATE Producto
-                                SET Nombre = %s,
-                                    categoria = %s
-                                WHERE Cod_barra = %s AND id_tienda = %s
-                                """,
-                                (nuevo_nombre, nueva_categoria, cod_barra, id_tienda)
-                            )
-                            conn.commit()
-                            st.success("✅ Producto actualizado correctamente.")
-                            st.rerun()
-                        except Exception as e:
-                            conn.rollback()
-                            st.error(f"❌ Error al actualizar: {e}")
-                        finally:
-                            cursor.close()
-                            conn.close()
-
-                with col2:
-                    # Verificar si el producto tiene referencias antes de permitir eliminar
-                    conn_check = obtener_conexion()
-                    cursor_check = conn_check.cursor()
-                    
-                    # Verificar en ProductoxCompra
-                    cursor_check.execute(
-                        "SELECT COUNT(*) FROM ProductoxCompra WHERE Cod_barra = %s AND id_tienda = %s",
-                        (cod_barra, id_tienda)
-                    )
-                    compras_count = cursor_check.fetchone()[0]
-                    
-                    # Verificar en ProductoxVenta
-                    cursor_check.execute(
-                        "SELECT COUNT(*) FROM ProductoxVenta WHERE Cod_barra = %s AND id_tienda = %s",
-                        (cod_barra, id_tienda)
-                    )
-                    ventas_count = cursor_check.fetchone()[0]
-                    
-                    cursor_check.close()
-                    conn_check.close()
-                    
-                    if compras_count > 0 or ventas_count > 0:
-                        st.markdown(f'<div class="warning-box">⚠️ <strong>Este producto tiene registros asociados:</strong><br>• {compras_count} compra(s) registrada(s)<br>• {ventas_count} venta(s) registrada(s)</div>', unsafe_allow_html=True)
-                        st.markdown('<div class="danger-box">⚠️ <strong>Si lo eliminas, se eliminarán TODAS sus compras y ventas asociadas.</strong></div>', unsafe_allow_html=True)
-                        
-                        # Checkbox con texto en color oscuro
-                        col_check1, col_check2 = st.columns([1, 12])
-                        with col_check1:
-                            confirm = st.checkbox("", key="confirm_checkbox_transacciones")
-                        with col_check2:
-                            st.markdown('<label for="confirm_checkbox_transacciones" style="color: #1a1a1a; font-weight: 500;">✅ Confirmo que quiero eliminar el producto y TODAS sus transacciones</label>', unsafe_allow_html=True)
-                        
-                        if st.button("🗑️ Eliminar producto y todas sus transacciones", use_container_width=True, type="primary"):
-                            if not confirm:
-                                st.warning("☝️ Marca la casilla para confirmar la eliminación.")
-                            else:
-                                try:
-                                    conn = obtener_conexion()
-                                    cursor = conn.cursor()
-                                    
-                                    # Iniciar transacción
-                                    conn.autocommit = False
-                                    
-                                    # 1. Eliminar compras asociadas
-                                    cursor.execute(
-                                        "DELETE FROM ProductoxCompra WHERE Cod_barra = %s AND id_tienda = %s",
-                                        (cod_barra, id_tienda)
-                                    )
-                                    st.info(f"✅ Eliminadas {compras_count} compras asociadas")
-                                    
-                                    # 2. Eliminar ventas asociadas
-                                    cursor.execute(
-                                        "DELETE FROM ProductoxVenta WHERE Cod_barra = %s AND id_tienda = %s",
-                                        (cod_barra, id_tienda)
-                                    )
-                                    st.info(f"✅ Eliminadas {ventas_count} ventas asociadas")
-                                    
-                                    # 3. Finalmente eliminar el producto
-                                    cursor.execute(
-                                        "DELETE FROM Producto WHERE Cod_barra = %s AND id_tienda = %s",
-                                        (cod_barra, id_tienda)
-                                    )
-                                    
-                                    # Confirmar todas las operaciones
-                                    conn.commit()
-                                    st.success("🗑️ Producto y todas sus transacciones eliminados correctamente.")
-                                    st.rerun()
-                                    
-                                except Exception as e:
-                                    conn.rollback()
-                                    st.error(f"❌ Error al eliminar: {e}")
-                                finally:
-                                    conn.autocommit = True
-                                    cursor.close()
-                                    conn.close()
-                    else:
-                        # Producto sin transacciones, eliminación simple
-                        col_check1, col_check2 = st.columns([1, 12])
-                        with col_check1:
-                            confirm = st.checkbox("", key="confirm_checkbox_simple")
-                        with col_check2:
-                            st.markdown('<label for="confirm_checkbox_simple" style="color: #1a1a1a; font-weight: 500;">¿Estás seguro que deseas eliminar este producto?</label>', unsafe_allow_html=True)
-                        
-                        if st.button("🗑️ Eliminar producto", use_container_width=True):
-                            if not confirm:
-                                st.warning("☝️ Marca la casilla para confirmar la eliminación.")
-                            else:
-                                try:
-                                    conn = obtener_conexion()
-                                    cursor = conn.cursor()
-                                    cursor.execute(
-                                        "DELETE FROM Producto WHERE Cod_barra = %s AND id_tienda = %s",
-                                        (cod_barra, id_tienda)
-                                    )
-                                    conn.commit()
-                                    st.success("🗑️ Producto eliminado correctamente.")
-                                    st.rerun()
-                                except Exception as e:
-                                    conn.rollback()
-                                    st.error(f"❌ Error al eliminar: {e}")
-                                finally:
-                                    cursor.close()
-                                    conn.close()
-            else:
-                # Mensaje de producto no encontrado con estilo personalizado
-                st.markdown("""
-                    <div style="background-color: #fff3cd; 
-                                padding: 12px; 
-                                border-radius: 8px; 
-                                border-left: 4px solid #ffc107;
-                                color: #856404;
-                                font-weight: 500;">
-                        ⚠️ Producto no encontrado. Verifica el código de barras.
-                    </div>
-                """, unsafe_allow_html=True)
-
-        except Exception as e:
-            st.error(f"❌ Error al buscar el producto: {e}")
-
+    prefijo = f"editar_tabla_{id_tienda}"
+    version_key = prefijo + "_version"
+    flash_key = prefijo + "_mensaje"
+    if flash_key in st.session_state:
+        st.success(st.session_state.pop(flash_key))
+    filtro = st.text_input("🔎 Código de barras del producto", placeholder="Ej: 123456789",
+                           help="Filtra los productos por código de barras. Guarda o cancela los cambios antes de cambiar el filtro.",
+                           key=prefijo + "_filtro")
     st.markdown("---")
     st.markdown('<div class="module-subtitle">📋 Lista de productos registrados</div>', unsafe_allow_html=True)
-
     try:
-        conn = obtener_conexion()
-        if not conn:
-            st.error("❌ No se pudo conectar a la base de datos.")
-            st.stop()
-
-        cursor = conn.cursor()
-
-        if cod_barra:
-            cursor.execute(
-                """
-                SELECT Cod_barra, Nombre, categoria
-                FROM Producto
-                WHERE id_tienda = %s AND Cod_barra LIKE %s
-                ORDER BY Nombre
-                """,
-                (id_tienda, '%' + cod_barra + '%')
-            )
+        productos = _cargar_productos_edicion(id_tienda, filtro)
+        if not productos:
+            if filtro:
+                st.warning("⚠️ Producto no encontrado. Verifica el código de barras.")
+            else:
+                st.info("No hay productos registrados.")
         else:
-            cursor.execute(
-                """
-                SELECT Cod_barra, Nombre, categoria
-                FROM Producto
-                WHERE id_tienda = %s
-                ORDER BY Nombre
-                """,
-                (id_tienda,)
+            originales = {str(c): (n, cat) for c, n, cat in productos}
+            df = pd.DataFrame([(str(c), n, cat, False) for c, n, cat in productos],
+                              columns=["Código de barras", "Nombre", "Categoría", "Eliminar"])
+            opciones = list(dict.fromkeys(list(categorias) + [cat for _, _, cat in productos if cat is not None]))
+            # La clave cambia cuando cambia el filtro o la base, evitando aplicar ediciones a otra fila.
+            huella = hashlib.sha256(repr((filtro, productos, opciones)).encode()).hexdigest()[:20]
+            clave = f"{prefijo}_{st.session_state.get(version_key, 0)}_{huella}"
+            st.caption("Edita el nombre o la categoría directamente en la tabla. Marca Eliminar si corresponde. Guarda antes de cambiar la búsqueda o salir.")
+            editado = st.data_editor(
+                df, use_container_width=True, hide_index=True,
+                height=38 + 35 * min(25, len(df)), num_rows="fixed",
+                disabled=["Código de barras"], key=clave,
+                column_config={
+                    "Código de barras": st.column_config.TextColumn("Código de barras"),
+                    "Nombre": st.column_config.TextColumn("Nombre", required=True),
+                    "Categoría": st.column_config.SelectboxColumn("Categoría", options=opciones, required=True),
+                    "Eliminar": st.column_config.CheckboxColumn("Eliminar", default=False),
+                },
             )
-
-        productos = cursor.fetchall()
-        cursor.close()
-        conn.close()
-
-        df = pd.DataFrame(productos, columns=["Código de barras", "Nombre", "Categoría"])
-        st.dataframe(df, use_container_width=True)
-
+            st.caption(f"{len(df)} producto(s). Desplázate dentro de la tabla para ver los demás.")
+            cambios = {}
+            eliminaciones = []
+            for codigo, nombre, categoria, eliminar in editado.itertuples(index=False, name=None):
+                if eliminar:
+                    eliminaciones.append(codigo)
+                    continue
+                nombre = None if pd.isna(nombre) else nombre
+                categoria = None if pd.isna(categoria) else categoria
+                if (nombre, categoria) != originales[codigo]:
+                    cambios[codigo] = (nombre, categoria)
+            invalidos = [c for c, (n, cat) in cambios.items()
+                         if not isinstance(n, str) or not n.strip() or
+                         (cat != originales[c][1] and cat not in categorias)]
+            if invalidos:
+                st.warning("Revisa el nombre y la categoría de: " + ", ".join(invalidos))
+            referencias = {}
+            confirm = not eliminaciones
+            if eliminaciones:
+                referencias = _referencias_para_eliminar(id_tienda, eliminaciones)
+                st.warning(f"Se eliminarán {len(eliminaciones)} producto(s). Esta operación no se puede deshacer.")
+                for c in eliminaciones:
+                    compras, ventas = referencias[c]
+                    st.write(f"{c} — {originales[c][0]}: {compras} compra(s), {ventas} venta(s).")
+                if any(a or b for a, b in referencias.values()):
+                    st.error("Si los eliminas, se eliminarán TODAS sus compras y ventas asociadas.")
+                firma = hashlib.sha256(repr(sorted(referencias.items())).encode()).hexdigest()[:20]
+                confirm = st.checkbox("Confirmo que deseo eliminar los productos marcados y TODAS sus transacciones asociadas.", key=clave + "_confirm_" + firma)
+            pendiente = bool(cambios or eliminaciones)
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("💾 Guardar cambios", use_container_width=True, type="primary", disabled=not pendiente or bool(invalidos) or not confirm):
+                    _guardar_edicion_tabla(id_tienda, originales, cambios, eliminaciones, referencias, categorias)
+                    st.session_state[flash_key] = f"✅ Cambios guardados: {len(cambios)} producto(s) actualizado(s) y {len(eliminaciones)} eliminado(s)."
+                    st.session_state[version_key] = st.session_state.get(version_key, 0) + 1
+                    st.rerun()
+            with col2:
+                if st.button("Cancelar cambios", use_container_width=True, disabled=not pendiente):
+                    st.session_state[version_key] = st.session_state.get(version_key, 0) + 1
+                    st.rerun()
     except Exception as e:
-        st.error(f"❌ Error al cargar la lista de productos: {e}")
+        st.error(f"❌ Error al cargar o guardar productos: {e}")
 
     st.markdown("---")
-    
-    # Usamos columnas para centrar el botón visualmente
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         if st.button("⬅ Volver al menú principal", use_container_width=True):
             st.session_state.module = None
             st.rerun()
+
